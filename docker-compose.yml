@@ -1,0 +1,88 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - jit-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - jit-network
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: jit_user
+      POSTGRES_PASSWORD: jit_pass
+      POSTGRES_DB: jit_analyzer
+    ports:
+      - "5432:5432"
+    networks:
+      - jit-network
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  backend-ingestion:
+    build:
+      context: ./backend-ingestion
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - DATABASE_URL=postgres://jit_user:jit_pass@postgres:5432/jit_analyzer?sslmode=disable
+      - KAFKA_BROKERS=kafka:9092
+      - ML_SERVICE_URL=http://ml-service:8000
+      - AGENTIC_AI_URL=http://web-server:3000/api/analyze
+    depends_on:
+      - kafka
+      - postgres
+    networks:
+      - jit-network
+
+  ml-service:
+    build:
+      context: ./backend-ml
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - PINECONE_API_KEY=${PINECONE_API_KEY:-placeholder}
+      - EMBEDDING_DIM=256
+      - NUM_CLASSES=5
+    networks:
+      - jit-network
+
+  web-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    ports:
+      - "3000:3000"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+    networks:
+      - jit-network
+
+networks:
+  jit-network:
+    driver: bridge
+
+volumes:
+  postgres_data:

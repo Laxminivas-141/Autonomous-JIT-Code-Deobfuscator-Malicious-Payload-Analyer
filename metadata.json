@@ -1,0 +1,6 @@
+{
+  "name": "JIT Payload Analyzer",
+  "description": "B.Tech Major Project: Autonomous JIT Code-Deobfuscator & Malicious Payload Analyzer Dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2 @@
+frida-tools>=12.0.0
+unicorn>=2.0.0

@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-deployment
+  labels:
+    app: malware-sandbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: malware-sandbox
+  template:
+    metadata:
+      labels:
+        app: malware-sandbox
+    spec:
+      # Crucial: This enforces the use of gVisor for strict kernel isolation
+      runtimeClassName: gvisor
+      containers:
+      - name: sandbox-container
+        image: jit-sandbox:latest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          # Required for Frida to attach to processes inside the container
+          capabilities:
+            add: ["SYS_PTRACE"]
+          # Drop other privileges for defense-in-depth
+          allowPrivilegeEscalation: false
+        resources:
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+          requests:
+            memory: "512Mi"
+            cpu: "500m"

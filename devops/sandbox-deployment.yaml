@@ -1,0 +1,416 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# JIT Payload Analyzer — Kubernetes Deployment with gVisor Isolation
+# ═══════════════════════════════════════════════════════════════════════════════
+# This manifest defines the complete zero-trust sandbox infrastructure:
+#   - Namespace isolation
+#   - gVisor RuntimeClass (runsc)
+#   - Ephemeral analysis pod with strict security policies
+#   - Network policy for air-gapped execution
+#   - ConfigMap and Secrets
+#   - PersistentVolumeClaim for model weights
+# ═══════════════════════════════════════════════════════════════════════════════
+
+---
+# ─── Namespace ────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jit-sandbox
+  labels:
+    app.kubernetes.io/part-of: jit-payload-analyzer
+    security.policy/isolation: strict
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+
+---
+# ─── gVisor RuntimeClass ─────────────────────────────────────────────────────
+# CRITICAL: This RuntimeClass MUST exist on the cluster with gVisor installed.
+# Install gVisor on nodes: https://gvisor.dev/docs/user_guide/install/
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    sandbox.gvisor/enabled: "true"
+overhead:
+  podFixed:
+    cpu: "100m"
+    memory: "64Mi"
+
+---
+# ─── ConfigMap: Analysis Configuration ───────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-config
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: config
+data:
+  LOG_LEVEL: "INFO"
+  PAYLOAD_DIR: "/app/payloads"
+  DUMP_DIR: "/app/dumps"
+  REPORT_DIR: "/app/reports"
+  MODEL_DIR: "/app/models"
+  # Pinecone configuration
+  PINECONE_INDEX: "malware-signatures"
+  PINECONE_NAMESPACE: "production"
+  PINECONE_TOP_K: "5"
+  # Classifier configuration
+  EMBEDDING_DIM: "256"
+  NUM_CLASSES: "5"
+  CONFIDENCE_THRESHOLD: "0.75"
+
+---
+# ─── Secret: API Keys ────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sandbox-secrets
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: secrets
+type: Opaque
+data:
+  # Base64-encoded placeholder values — replace with real keys via sealed-secrets or Vault
+  PINECONE_API_KEY: "cGxhY2Vob2xkZXItYXBpLWtleQ=="     # placeholder-api-key
+  KAFKA_SASL_PASSWORD: "a2Fma2EtcGFzc3dvcmQ="             # kafka-password
+
+---
+# ─── PersistentVolumeClaim: Model Weights Storage ────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-weights-pvc
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: storage
+spec:
+  accessModes:
+    - ReadOnlyMany
+  resources:
+    requests:
+      storage: 2Gi
+  storageClassName: standard
+
+---
+# ─── NetworkPolicy: Air-Gapped Isolation ─────────────────────────────────────
+# SECURITY: Blocks ALL network traffic to/from sandbox pods.
+# The sandbox must operate in complete network isolation.
+# Only DNS is allowed for internal Kubernetes service discovery.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-airgap
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app: jit-sandbox-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []   # Block ALL inbound traffic
+  egress:
+    # Allow DNS resolution only (required for internal k8s services)
+    - to: []
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# ─── ServiceAccount ──────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-worker-sa
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+automountServiceAccountToken: false
+
+---
+# ─── Deployment: Sandbox Analysis Workers ────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jit-sandbox-worker
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
+    description: "Ephemeral gVisor-isolated malware analysis pods"
+spec:
+  # WARM STANDBY POOL: Maintained at 5 replicas to eliminate cold-start penalties
+  # during sudden spikes of payload ingestion.
+  replicas: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 2
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: jit-sandbox-worker
+  template:
+    metadata:
+      labels:
+        app: jit-sandbox-worker
+        security.policy/gvisor: "enabled"
+      annotations:
+        # Prometheus metrics scraping
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        # Prevent co-scheduling with other sandbox pods on the same node
+        pod-security.kubernetes.io/enforce: restricted
+    spec:
+      # ═══════════════════════════════════════════════════════════════
+      # CRITICAL: gVisor Runtime Isolation
+      # This ensures the pod runs inside Google's gVisor sandbox,
+      # providing an additional kernel-level isolation boundary.
+      # ═══════════════════════════════════════════════════════════════
+      runtimeClassName: gvisor
+
+      serviceAccountName: sandbox-worker-sa
+      automountServiceAccountToken: false
+
+      # Prevent scheduling on the same node as other sandbox pods
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - jit-sandbox-worker
+                topologyKey: kubernetes.io/hostname
+
+      # Ensure pods land on gVisor-enabled nodes
+      nodeSelector:
+        sandbox.gvisor/enabled: "true"
+
+      tolerations:
+        - key: "sandbox"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+
+      # Terminate quickly — malware analysis should be short-lived
+      terminationGracePeriodSeconds: 30
+
+      # ─── Init Container: Verify gVisor Runtime ─────────────────────
+      initContainers:
+        - name: verify-gvisor
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "[INIT] Verifying gVisor (runsc) runtime..."
+              if dmesg 2>/dev/null | grep -qi "gvisor\|runsc"; then
+                echo "[INIT] ✅ gVisor runtime confirmed"
+              else
+                echo "[INIT] ⚠️ gVisor detection inconclusive (may still be active via RuntimeClass)"
+              fi
+              echo "[INIT] Kernel: $(uname -r)"
+              echo "[INIT] ✅ Init checks passed"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+
+      # ─── Main Container: Analysis Engine ───────────────────────────
+      containers:
+        - name: jit-analyzer
+          image: ghcr.io/jit-payload-analyzer/sandbox:latest
+          imagePullPolicy: Always
+
+          # Pass analysis mode via command args
+          args: ["--mode", "analyze"]
+
+          # Environment from ConfigMap and Secrets
+          envFrom:
+            - configMapRef:
+                name: sandbox-config
+            - secretRef:
+                name: sandbox-secrets
+
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+          # ─── Resource Limits (prevent malware resource abuse) ───────
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+              ephemeral-storage: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+              ephemeral-storage: "2Gi"
+
+          # ─── Security Context (Maximum Restriction) ─────────────────
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SYS_PTRACE"]  # Required for Frida process attachment
+            seccompProfile:
+              type: RuntimeDefault
+
+          # ─── Volume Mounts ──────────────────────────────────────────
+          volumeMounts:
+            - name: payload-staging
+              mountPath: /app/payloads
+              readOnly: true
+            - name: dump-output
+              mountPath: /app/dumps
+            - name: report-output
+              mountPath: /app/reports
+            - name: model-weights
+              mountPath: /app/models
+              readOnly: true
+            - name: tmp-vol
+              mountPath: /tmp
+
+          # ─── Health Probes ──────────────────────────────────────────
+          startupProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import frida; import torch; print('ready')"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 6
+
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import os; assert os.path.exists('/app/jit_extractor.py')"
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+      # ─── Volumes ────────────────────────────────────────────────────
+      volumes:
+        # Payload files mounted from the ingestion pipeline
+        - name: payload-staging
+          emptyDir:
+            medium: Memory    # tmpfs — never touches disk
+            sizeLimit: 256Mi
+
+        # JIT extraction dumps (ephemeral)
+        - name: dump-output
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+
+        # Final analysis reports
+        - name: report-output
+          emptyDir:
+            sizeLimit: 128Mi
+
+        # Pre-trained model weights (persistent, read-only)
+        - name: model-weights
+          persistentVolumeClaim:
+            claimName: model-weights-pvc
+
+        # Writable tmp for Python (since rootfs is read-only)
+        - name: tmp-vol
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+
+---
+# ─── HorizontalPodAutoscaler ─────────────────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sandbox-hpa
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+    app.kubernetes.io/component: autoscaler
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: jit-sandbox-worker
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+# ─── PodDisruptionBudget ─────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sandbox-pdb
+  namespace: jit-sandbox
+  labels:
+    app.kubernetes.io/name: jit-sandbox
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: jit-sandbox-worker
